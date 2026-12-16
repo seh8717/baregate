@@ -34,6 +34,7 @@ class SynthSymbol:
     value: int
     size: int
     section_name: str | None = None
+    shndx_override: int | None = None
 
 
 def build_gnu_build_id_note(digest: bytes, endian: str = "<", align: int = 4) -> bytes:
@@ -97,7 +98,9 @@ def build_synthetic_elf(
             name_off = len(strtab_bytes)
             strtab_bytes.extend(sym.name.encode("utf-8") + b"\x00")
             st_info = ((sym.bind & 0xF) << 4) | (sym.sym_type & 0xF)
-            if sym.section_name is None:
+            if sym.shndx_override is not None:
+                shndx = sym.shndx_override
+            elif sym.section_name is None:
                 shndx = 0
             elif sym.section_name == "*ABS*":
                 shndx = 0xFFF1

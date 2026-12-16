@@ -13,11 +13,14 @@ from baregate.elf import (
     BuildIdInfo,
     ElfFile,
     ElfSymbol,
+    SHN_LORESERVE,
     SHN_UNDEF,
+    SHT_PROGBITS,
     STB_LOCAL,
     SectionHeader,
     bind_name,
     find_build_id,
+    is_debug_section_name,
     parse_elf_file,
     sym_type_name,
 )
@@ -112,12 +115,20 @@ class ParityReport:
             f"cand={self.elf_summary['cand_alloc_sections']}, "
             f"diffs={self.elf_summary['section_diffs']}"
         )
+        ref_dbg = self.symbol_summary.get("ref_debug_excluded", 0)
+        cand_dbg = self.symbol_summary.get("cand_debug_excluded", 0)
         lines.append(
             f"  symbols (.symtab): ref={self.symbol_summary['ref_count']}, "
             f"cand={self.symbol_summary['cand_count']}, "
             f"local_renames={self.symbol_summary['local_renames']}, "
             f"diffs={self.symbol_summary['diffs']}"
         )
+        if ref_dbg or cand_dbg:
+            lines.append(
+                f"    debug-section symbols excluded: "
+                f"ref={ref_dbg}, cand={cand_dbg} "
+                "(included in ref/cand counts)"
+            )
         if self.hex_summary is not None:
             lines.append(
                 f"  Intel HEX: ref={self.hex_summary['ref_bytes']}B, "
@@ -653,6 +664,41 @@ def _sym_layout_key(sym: ElfSymbol) -> tuple[int, int, int, int, bool]:
     return (sym.bind, sym.sym_type, sym.value, sym.size, sym.shndx != SHN_UNDEF)
 
 
+def _overlaps_load_file_range(elf: ElfFile, sec: SectionHeader) -> bool:
+    sec_start = sec.sh_offset
+    sec_end = sec.sh_offset + sec.sh_size
+    for ph in elf.load_segments:
+        if ph.p_filesz <= 0:
+            continue
+        ph_start = ph.p_offset
+        ph_end = ph.p_offset + ph.p_filesz
+        if sec.sh_size == 0:
+            if ph_start <= sec_start < ph_end:
+                return True
+        elif sec_start < ph_end and ph_start < sec_end:
+            return True
+    return False
+
+
+def _is_unloaded_debug_section(elf: ElfFile, sec: SectionHeader) -> bool:
+    return (
+        not sec.is_alloc
+        and sec.sh_type == SHT_PROGBITS
+        and sec.sh_addr == 0
+        and is_debug_section_name(sec.name)
+        and not _overlaps_load_file_range(elf, sec)
+    )
+
+
+def _excluded_debug_section_indices(elf: ElfFile) -> frozenset[int]:
+    limit = min(SHN_LORESERVE, len(elf.sections))
+    return frozenset(
+        idx
+        for idx in range(1, limit)
+        if _is_unloaded_debug_section(elf, elf.sections[idx])
+    )
+
+
 def _compare_symtabs(
     ref_elf: ElfFile,
     cand_elf: ElfFile,
@@ -669,7 +715,15 @@ def _compare_symtabs(
                 message="Neither ELF contains a .symtab section; symbol comparison skipped",
             )
         )
-        return {"ref_count": 0, "cand_count": 0, "local_renames": 0, "diffs": 0}
+        return {
+            "ref_count": 0,
+            "cand_count": 0,
+            "ref_debug_excluded": 0,
+            "cand_debug_excluded": 0,
+            "counts_include_debug_excluded": True,
+            "local_renames": 0,
+            "diffs": 0,
+        }
 
     if ref_elf.has_symtab != cand_elf.has_symtab:
         missing = "reference" if not ref_elf.has_symtab else "candidate"
@@ -684,20 +738,30 @@ def _compare_symtabs(
         return {
             "ref_count": len(ref_elf.symbols),
             "cand_count": len(cand_elf.symbols),
+            "ref_debug_excluded": 0,
+            "cand_debug_excluded": 0,
+            "counts_include_debug_excluded": True,
             "local_renames": 0,
             "diffs": 1,
         }
 
+    ref_excluded_secs = _excluded_debug_section_indices(ref_elf)
+    cand_excluded_secs = _excluded_debug_section_indices(cand_elf)
+    ref_symbols = [s for s in ref_elf.symbols if s.shndx not in ref_excluded_secs]
+    cand_symbols = [s for s in cand_elf.symbols if s.shndx not in cand_excluded_secs]
+    ref_debug_excluded = len(ref_elf.symbols) - len(ref_symbols)
+    cand_debug_excluded = len(cand_elf.symbols) - len(cand_symbols)
+
     # Step A: Exact multiset match on name, layout and definition status.
-    ref_counts = Counter(_sym_exact_key(s) for s in ref_elf.symbols)
-    cand_counts = Counter(_sym_exact_key(s) for s in cand_elf.symbols)
+    ref_counts = Counter(_sym_exact_key(s) for s in ref_symbols)
+    cand_counts = Counter(_sym_exact_key(s) for s in cand_symbols)
 
     ref_rem: list[ElfSymbol] = []
     cand_rem: list[ElfSymbol] = []
 
     ref_matched_budget = ref_counts & cand_counts
     ref_skip = Counter(ref_matched_budget)
-    for sym in ref_elf.symbols:
+    for sym in ref_symbols:
         k = _sym_exact_key(sym)
         if ref_skip[k] > 0:
             ref_skip[k] -= 1
@@ -705,7 +769,7 @@ def _compare_symtabs(
             ref_rem.append(sym)
 
     cand_skip = Counter(ref_matched_budget)
-    for sym in cand_elf.symbols:
+    for sym in cand_symbols:
         k = _sym_exact_key(sym)
         if cand_skip[k] > 0:
             cand_skip[k] -= 1
@@ -877,6 +941,9 @@ def _compare_symtabs(
     return {
         "ref_count": len(ref_elf.symbols),
         "cand_count": len(cand_elf.symbols),
+        "ref_debug_excluded": ref_debug_excluded,
+        "cand_debug_excluded": cand_debug_excluded,
+        "counts_include_debug_excluded": True,
         "local_renames": local_renames,
         "diffs": diffs,
     }

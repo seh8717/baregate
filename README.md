@@ -21,7 +21,7 @@ Verify firmware binary equivalence across ELF32/ELF64, Intel HEX, and linker `.m
 Install directly from the GitHub release tag:
 
 ```bash
-python -m pip install "git+https://github.com/seh8717/baregate.git@v0.1.0"
+python -m pip install "git+https://github.com/seh8717/baregate.git@v0.1.1"
 baregate --version
 ```
 
@@ -80,6 +80,68 @@ baregate parity: FAIL (PARTIAL, skipped=hex,map)
 
 </details>
 
+## Real firmware example
+
+These are two commits from [TinyUSB](https://github.com/hathach/tinyusb), an open-source USB stack. Each was built before and after the change, then compared by ELF, Intel HEX and linker map.
+
+**The function name changed, the firmware did not.** [`148fabb96`](https://github.com/hathach/tinyusb/commit/148fabb96b16fe0899004ba71d6447ec3995cf55) renames a static function. On the TI `ek_tm4c123gxl` board, all 22,344 data bytes in the HEX file stay the same, and `baregate` reports the new name.
+
+```text
+baregate parity: PASS (FULL)
+  ...
+  Intel HEX: ref=22344B, cand=22344B, masked=0B, diff_bytes=0
+  linker map: ref=21, cand=21, diffs=0, info=1
+  findings:
+    [RENAME] (symtab/LOCAL_SYMBOL_RENAME) Local symbol renamed at 0x00002AED (size=0xA8, type=FUNC): 'pipe0_process_status_isr.constprop.0' -> 'pipe0_process_xfer_state_isr.constprop.0'
+    ...
+```
+
+**The rename came with a code change.** [`8849515a0`](https://github.com/hathach/tinyusb/commit/8849515a0e1d1179d20a42b7b92c0e0a4d1aa131) renames a field and, as its message says, changes the unit from bytes to words. On the `stm32f407disco` board, the HEX data grows by 20 bytes.
+
+```text
+baregate parity: FAIL (FULL)
+  ...
+  Intel HEX: ref=27416B, cand=27436B, masked=0B, diff_bytes=7791
+  linker map: ref=27, cand=27, diffs=12, info=7
+  findings:
+    ...
+    [FAIL] (elf/SECTION_META_DIFF) ELF section '.text' metadata differs: size 0x4700 -> 0x4724
+    ...
+```
+
+`PASS` means the firmware data, load layout and compared symbols match under the rules below. The files themselves can differ, for example in debug information. It is not a hardware test. This project is not affiliated with TinyUSB.
+
+<details>
+<summary>Build and compare both commits yourself</summary>
+
+You need `baregate`, Git, CMake, Ninja, Python and [xPack `arm-none-eabi-gcc` 14.2.1-1.1](https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/tag/v14.2.1-1.1) on `PATH`. Other compiler versions can give different sizes. On Windows, run this in Git Bash.
+
+```bash
+git clone --filter=blob:none https://github.com/hathach/tinyusb.git
+cd tinyusb
+
+compare() {  # chip family, board, commit before, commit after
+  for rev in "$3" "$4"; do
+    git checkout "$rev"
+    python tools/get_deps.py "$1"
+    rm -rf build
+    cmake -S examples/device/cdc_msc -B build -G Ninja -DBOARD="$2" -DCMAKE_BUILD_TYPE=MinSizeRel
+    cmake --build build
+    mkdir -p "../out/$rev"
+    cp build/cdc_msc.elf build/cdc_msc.hex build/cdc_msc.elf.map "../out/$rev/"
+  done
+  baregate parity --no-build-id \
+    --ref-elf "../out/$3/cdc_msc.elf" --cand-elf "../out/$4/cdc_msc.elf" \
+    --ref-hex "../out/$3/cdc_msc.hex" --cand-hex "../out/$4/cdc_msc.hex" \
+    --ref-map "../out/$3/cdc_msc.elf.map" --cand-map "../out/$4/cdc_msc.elf.map"
+}
+
+compare tm4c ek_tm4c123gxl f1080e158 148fabb96
+compare stm32f4 stm32f407disco a39e9cdf2 8849515a0
+```
+
+</details>
+
 ## Features
 
 - **Zero runtime dependencies**: Python 3.10+ standard library only (`dependencies = []`), zero network module imports.
@@ -89,7 +151,8 @@ baregate parity: FAIL (PARTIAL, skipped=hex,map)
   - Masks **only** the exact `build-id` digest bytes and fails if the `build-id` moves or changes size. HEX masking requires an allocated digest with a complete, unambiguous mapping from file offsets and virtual addresses to physical load addresses.
   - Both modes compare `PT_LOAD` segments in program-header order, including overlapping loads and zero-fill segments. Changes to `p_vaddr`, `p_paddr`, `p_filesz`, `p_memsz`, `p_flags` or `p_align` fail. Each file's `p_offset` selects the bytes to compare. Moving identical bytes within a file is allowed when the load layout stays the same.
   - Images with neither file-backed load bytes nor file-backed allocated sections are rejected. Use `--no-build-id` for images without section headers.
-  - Reports local symbol renames at identical binding, type, address, size and definition status as `RENAME` by default or `FAIL` with `--strict-renames`. Global and weak renames, moves, size changes, additions, removals and changes in definition status fail.
+  - For the symbols it compares, reports local symbol renames at identical binding, type, address, size and definition status as `RENAME` by default or `FAIL` with `--strict-renames`. Global and weak renames, moves, size changes, additions, removals and changes in definition status fail.
+  - Leaves out symbols that exist only in debug sections, such as those GCC adds with LTO and `-g3`. This applies only to non-allocated `SHT_PROGBITS` sections named `.debug*`, `.zdebug*` or `.gnu.debuglto_*`, at address `0` and outside every `PT_LOAD` file range. All other symbols are compared. The `.symtab` totals include the symbols left out, and text output shows their number when it is not zero.
 - **Strict Intel HEX parity**:
   - Supports record types `00`, `01`, `02`, `03`, `04`, `05`.
   - Rejects internal whitespace, checksum and byte-count mismatches, overlapping addresses, multiple start records, missing EOF and records after EOF. Linear addresses carry across 64 KiB boundaries. Segment offsets wrap at 64 KiB.
@@ -239,7 +302,7 @@ python -I -B tools/render_terminal_svg.py docs/demo.txt docs/demo.svg --title "b
 
 - `baregate check` is a fast, deterministic lexical/structural guard for bare-metal C hygiene; it is **not** a full C preprocessor, type checker, or compiler front end, and it does not expand `#include` trees or complex conditional `#if` branches.
 - `baregate parity` compares each supplied pair independently. Full coverage describes which artifacts were compared. It does not establish that the HEX and map were produced from the supplied ELF or prove semantic equivalence after code generation changes.
-- Non-allocated ELF sections such as `.debug_*` and `.comment` are excluded from section byte comparisons. Load comparisons include embedded headers and padding in both modes. The default mode skips only verified digest bytes with an unambiguous physical mapping.
+- Non-allocated ELF sections such as `.debug_*` and `.comment` are excluded from section byte comparisons. Symbols in unloaded debug sections are left out of the symbol comparison. Load comparisons include embedded headers and padding in both modes. The default mode skips only verified digest bytes with an unambiguous physical mapping.
 
 ## License
 

@@ -59,6 +59,18 @@ STT_TLS = 6
 NT_GNU_BUILD_ID = 3
 GNU_NOTE_NAME = b"GNU\x00"
 
+DEBUG_SECTION_PREFIXES = (
+    ".debug",
+    ".zdebug",
+    ".gnu.debuglto_",
+)
+
+
+def is_debug_section_name(name: str) -> bool:
+    """Return True if a section name identifies a DWARF or LTO debug section."""
+    return name.startswith(DEBUG_SECTION_PREFIXES)
+
+
 BIND_NAMES = {
     STB_LOCAL: "LOCAL",
     STB_GLOBAL: "GLOBAL",
@@ -594,7 +606,7 @@ def parse_elf_bytes(data: bytes, source_name: str = "<memory>") -> ElfFile:
             sym_name = _read_cstr(strtab, st_name, f"symtab[{i}].st_name") if strtab else ""
             bind = st_info >> 4
             sym_type = st_info & 0xF
-            if 0 < st_shndx < len(sections):
+            if 0 < st_shndx < min(SHN_LORESERVE, len(sections)):
                 sec_name = sections[st_shndx].name
             elif st_shndx == SHN_ABS:
                 sec_name = "*ABS*"
