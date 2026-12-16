@@ -1,13 +1,77 @@
 # baregate
 
-Zero-dependency firmware binary equivalence gate (build-id-masked ELF32/ELF64 + Intel HEX + linker `.map` parity) and deterministic bare-metal C safety checks.
+Verify firmware binary equivalence across ELF32/ELF64, Intel HEX, and linker `.map` files—masking only the GNU `build-id`—plus deterministic bare-metal C safety checks.
 
-## Problem
+[![CI](https://github.com/seh8717/baregate/actions/workflows/ci.yml/badge.svg)](https://github.com/seh8717/baregate/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
+[![Zero Runtime Dependencies](https://img.shields.io/badge/Dependencies-zero%20runtime-2ea44f.svg)](pyproject.toml)
 
-During bare-metal firmware refactoring (splitting translation units, renaming `static` helpers, reorganizing headers, or adjusting debug metadata), teams need two fast CI gates that run anywhere with only Python 3.10+:
+## Why `baregate`?
 
-1. **Binary equivalence** (`baregate parity`) compares ordered ELF load segments, allocated sections, symbols when available, Intel HEX images and linker maps between builds.
-2. **C checks** (`baregate check`) flag explicit double-precision types, report unsuffixed floating-point literals, restrict section placement attributes and check `switch`, `else if` and `goto` structure without invoking a compiler.
+- **Prove a refactor did not change the flashed image**: Compare `PT_LOAD` segments (including `VMA != LMA` `.data`), allocated ELF32/ELF64 sections, `.symtab` symbols, Intel HEX physical bytes, and GNU ld/LLD `.map` layouts across builds.
+- **Mask only the verified GNU `build-id` digest**: Instead of stripping sections or ignoring whole regions, `baregate` masks only the exact `build-id` digest bytes and fails if the note moves, resizes, or any other load byte changes.
+- **Catch bare-metal C hazards without a compiler**: Run deterministic lexical/structural checks for forbidden `double` types (`fpu-double`), stray linker section attributes (`section-guard`), and missing `switch` `default:`, terminating `else`, or backward `goto` (`control-flow`).
+- **Run anywhere with Python 3.10+**: Zero runtime dependencies (`dependencies = []`) and no cross-toolchain binaries required in CI.
+
+## Quickstart
+
+Install directly from the GitHub release tag:
+
+```bash
+python -m pip install "git+https://github.com/seh8717/baregate.git@v0.1.0"
+baregate --version
+```
+
+Run binary equivalence or bare-metal C safety checks:
+
+```bash
+# Compare ELF + Intel HEX + linker .map (GNU build-id masked automatically)
+baregate parity \
+  --ref-elf build_ref/firmware.elf --cand-elf build_cand/firmware.elf \
+  --ref-hex build_ref/firmware.hex --cand-hex build_cand/firmware.hex \
+  --ref-map build_ref/firmware.map --cand-map build_cand/firmware.map
+
+# Run all three C guards (fpu-double, section-guard, control-flow)
+baregate check src/ include/
+```
+
+Or try the self-contained synthetic demo from a clone (no real firmware artifacts needed):
+
+```bash
+git clone https://github.com/seh8717/baregate.git
+cd baregate
+python -I -B examples/demo_synthetic.py
+```
+
+## Example Output
+
+From `python -I -B examples/demo_synthetic.py` (trimmed to the two parity checks; temp paths shown as `<tmp>/`):
+
+```text
+=== 1. Parity (refactored build-id + local rename + .debug_info drift) ===
+baregate parity: PASS (FULL)
+  ref ELF:  <tmp>/ref.elf
+  cand ELF: <tmp>/cand.elf
+  build-id: masked 20 bytes in .note.gnu.build-id (vaddr=0x08000110, paddr=0x08000110..0x08000124)
+    ref:  1111111111111111111111111111111111111111
+    cand: 2222222222222222222222222222222222222222
+  ELF alloc sections: ref=4, cand=4, diffs=0
+  symbols (.symtab): ref=3, cand=3, local_renames=1, diffs=0
+  Intel HEX: ref=84B, cand=84B, masked=20B, diff_bytes=0
+  linker map: ref=5, cand=5, diffs=0, info=1
+  findings:
+    [RENAME] (symtab/LOCAL_SYMBOL_RENAME) Local symbol renamed at 0x08000010 (size=0x10, type=FUNC): 'calc_crc_v1' -> 'calc_crc_v2'
+    [INFO] (map/MAP_SECTION_CHANGED) Linker map section '.debug_info' changed: size 0x120 -> 0x148
+
+=== 2. Parity (1-byte flash mutation) ===
+baregate parity: FAIL (PARTIAL, skipped=hex,map)
+  ...
+  findings:
+    [FAIL] (elf/LOAD_BYTES_DIFF) PT_LOAD[0] bytes differ in physical range 0x8000000..0x8000020
+    [FAIL] (elf/SECTION_BYTES_DIFF) ELF section '.text' differs by 1 byte(s); first diff at offset 0x7 (vaddr 0x08000007): ref=0x07, cand=0xF8
+    [RENAME] (symtab/LOCAL_SYMBOL_RENAME) Local symbol renamed at 0x08000010 (size=0x10, type=FUNC): 'calc_crc_v1' -> 'calc_crc_v2'
+```
 
 ## Features
 
@@ -32,9 +96,9 @@ During bare-metal firmware refactoring (splitting translation units, renaming `s
   - `section-guard`: blocks `#pragma section`, `__section__(...)`, and `__attribute__((...section(...)))` outside configured `allowed_headers`.
   - `control-flow`: enforces direct `default:` in every `switch` (tracking nested switches), terminating `else` on `if ... else if` chains (standalone `if` permitted), and forward-only `goto` targeting labels in the same or an enclosing block (blocking backward jumps, inner/sibling block entries, undefined labels, and computed `goto *expr`).
 
-## Local installation and execution
+## Local Checkout Installation
 
-Use Python 3.10+ and a local checkout. This pre-release guide assumes no public package or repository is available. From the checkout root, install into your active environment and verify the module entry point.
+Use Python 3.10+ from a local checkout to install into your active environment and verify the module entry point:
 
 ```bash
 python -m pip install .
