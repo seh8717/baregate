@@ -94,7 +94,8 @@ jobs:
               check=True,
           )
           print("Isolated wheel version:", ver.stdout.strip())
-          assert ver.stdout.strip() == "baregate 0.1.0", ver.stdout
+          expected = "baregate " + wheel.name.split("-")[1]
+          assert ver.stdout.strip() == expected, (ver.stdout, expected)
 
           hlp = subprocess.run(
               [str(baregate_exe), "--help"],
