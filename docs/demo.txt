@@ -1,0 +1,23 @@
+$ python -I -B examples/demo_synthetic.py
+=== 1. Parity (refactored build-id + local rename + .debug_info drift) ===
+baregate parity: PASS (FULL)
+  ref ELF:  <tmp>/ref.elf
+  cand ELF: <tmp>/cand.elf
+  build-id: masked 20 bytes in .note.gnu.build-id (vaddr=0x08000110, paddr=0x08000110..0x08000124)
+    ref:  1111111111111111111111111111111111111111
+    cand: 2222222222222222222222222222222222222222
+  ELF alloc sections: ref=4, cand=4, diffs=0
+  symbols (.symtab): ref=3, cand=3, local_renames=1, diffs=0
+  Intel HEX: ref=84B, cand=84B, masked=20B, diff_bytes=0
+  linker map: ref=5, cand=5, diffs=0, info=1
+  findings:
+    [RENAME] (symtab/LOCAL_SYMBOL_RENAME) Local symbol renamed at 0x08000010 (size=0x10, type=FUNC): 'calc_crc_v1' -> 'calc_crc_v2'
+    [INFO] (map/MAP_SECTION_CHANGED) Linker map section '.debug_info' changed: size 0x120 -> 0x148
+
+=== 2. Parity (1-byte flash mutation) ===
+baregate parity: FAIL (PARTIAL, skipped=hex,map)
+  ...
+  findings:
+    [FAIL] (elf/LOAD_BYTES_DIFF) PT_LOAD[0] bytes differ in physical range 0x8000000..0x8000020
+    [FAIL] (elf/SECTION_BYTES_DIFF) ELF section '.text' differs by 1 byte(s); first diff at offset 0x7 (vaddr 0x08000007): ref=0x07, cand=0xF8
+    [RENAME] (symtab/LOCAL_SYMBOL_RENAME) Local symbol renamed at 0x08000010 (size=0x10, type=FUNC): 'calc_crc_v1' -> 'calc_crc_v2'

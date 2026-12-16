@@ -7,6 +7,8 @@ Verify firmware binary equivalence across ELF32/ELF64, Intel HEX, and linker `.m
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![Zero Runtime Dependencies](https://img.shields.io/badge/Dependencies-zero%20runtime-2ea44f.svg)](pyproject.toml)
 
+![baregate demo](docs/demo.svg)
+
 ## Why `baregate`?
 
 - **Prove a refactor did not change the flashed image**: Compare `PT_LOAD` segments (including `VMA != LMA` `.data`), allocated ELF32/ELF64 sections, `.symtab` symbols, Intel HEX physical bytes, and GNU ld/LLD `.map` layouts across builds.
@@ -46,7 +48,10 @@ python -I -B examples/demo_synthetic.py
 
 ## Example Output
 
-From `python -I -B examples/demo_synthetic.py` (trimmed to the two parity checks; temp paths shown as `<tmp>/`):
+The terminal preview at the top is rendered from [`docs/demo.txt`](docs/demo.txt), captured from `python -I -B examples/demo_synthetic.py` (trimmed to the two parity checks; temp paths shown as `<tmp>/`).
+
+<details>
+<summary>Copyable text output (parity checks)</summary>
 
 ```text
 === 1. Parity (refactored build-id + local rename + .debug_info drift) ===
@@ -72,6 +77,8 @@ baregate parity: FAIL (PARTIAL, skipped=hex,map)
     [FAIL] (elf/SECTION_BYTES_DIFF) ELF section '.text' differs by 1 byte(s); first diff at offset 0x7 (vaddr 0x08000007): ref=0x07, cand=0xF8
     [RENAME] (symtab/LOCAL_SYMBOL_RENAME) Local symbol renamed at 0x08000010 (size=0x10, type=FUNC): 'calc_crc_v1' -> 'calc_crc_v2'
 ```
+
+</details>
 
 ## Features
 
@@ -219,6 +226,14 @@ baregate check: FAIL
 ```
 
 The two deliberate failures demonstrate detection of a one-byte code mutation and five C policy violations.
+
+### Regenerating the demo image
+
+After updating `docs/demo.txt` from real demo output (with temporary directory paths replaced by `<tmp>/`), re-render `docs/demo.svg` with:
+
+```bash
+python -I -B tools/render_terminal_svg.py docs/demo.txt docs/demo.svg --title "baregate - synthetic demo" --max-cols 112
+```
 
 ## Scope and Non-Goals
 
