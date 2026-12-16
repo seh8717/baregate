@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "baregate"
+version = "0.1.0"
+description = "Zero-dependency firmware binary equivalence gate and deterministic bare-metal C safety checks"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+authors = [
+  { name = "SEH" },
+]
+keywords = [
+  "firmware",
+  "embedded",
+  "bare-metal",
+  "elf",
+  "intel-hex",
+  "linker-map",
+  "binary-equivalence",
+  "build-id",
+  "static-analysis",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Embedded Systems",
+  "Topic :: Software Development :: Quality Assurance",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/seh8717/baregate"
+Repository = "https://github.com/seh8717/baregate"
+Issues = "https://github.com/seh8717/baregate/issues"
+
+[project.scripts]
+baregate = "baregate.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
