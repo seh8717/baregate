@@ -37,6 +37,18 @@ class SynthSymbol:
     shndx_override: int | None = None
 
 
+@dataclass
+class SynthProgramHeader:
+    p_type: int
+    p_flags: int
+    p_offset: int
+    p_vaddr: int
+    p_paddr: int
+    p_filesz: int
+    p_memsz: int
+    p_align: int = 4
+
+
 def build_gnu_build_id_note(digest: bytes, endian: str = "<", align: int = 4) -> bytes:
     """Build a GNU NT_GNU_BUILD_ID note payload with 4- or 8-byte alignment."""
     hdr = struct.pack(endian + "III", 4, len(digest), 3) + b"GNU\x00"
@@ -54,11 +66,22 @@ def build_synthetic_elf(
     *,
     bits: int = 32,
     endian: str = "<",
+    e_type: int = 2,
     e_machine: int = 40,
     e_entry: int = 0x08000000,
+    e_flags: int = 0,
     sections: list[SynthSection],
     symbols: list[SynthSymbol] | None = None,
     include_symtab: bool = True,
+    load_header: bool = False,
+    prepend_phdrs: list[SynthProgramHeader] | None = None,
+    append_phdrs: list[SynthProgramHeader] | None = None,
+    pre_shdr_pad: int = 0,
+    shoff_override: int | None = None,
+    shdr_entry_size: int | None = None,
+    trailing_shdrs: int = 0,
+    duplicate_shstrtab: bool = False,
+    use_second_shstrtab: bool = False,
 ) -> bytes:
     """Construct a valid ELF32 or ELF64 (LE or BE) image for unit testing."""
     assert bits in (32, 64)
@@ -66,7 +89,9 @@ def build_synthetic_elf(
 
     eh_size = 52 if bits == 32 else 64
     ph_size = 32 if bits == 32 else 56
-    sh_size = 40 if bits == 32 else 64
+    base_sh_size = 40 if bits == 32 else 64
+    sh_size = shdr_entry_size if shdr_entry_size is not None else base_sh_size
+    assert sh_size >= base_sh_size
     sym_size = 16 if bits == 32 else 24
 
     # Assign section indices (1..N for user sections).
@@ -117,7 +142,9 @@ def build_synthetic_elf(
         symtab_bytes = b"".join(sym_entries)
 
     load_secs = [s for s in sections if s.in_load and (s.sh_flags & 0x2)]
-    phnum = len(load_secs)
+    pre_phdrs = list(prepend_phdrs or ())
+    post_phdrs = list(append_phdrs or ())
+    phnum = len(pre_phdrs) + len(load_secs) + len(post_phdrs)
     phoff = eh_size if phnum > 0 else 0
 
     cursor = eh_size + phnum * ph_size
@@ -150,48 +177,84 @@ def build_synthetic_elf(
 
     shstrtab_off = len(blob)
     blob.extend(shstrtab)
+    shstrtab2_off = shstrtab_off
+    if duplicate_shstrtab:
+        shstrtab2_off = len(blob)
+        blob.extend(shstrtab)
+
+    if pre_shdr_pad > 0:
+        blob.extend(b"\x00" * pre_shdr_pad)
 
     pad = (-len(blob)) % 8
     blob.extend(b"\x00" * pad)
+    if shoff_override is not None:
+        assert shoff_override >= len(blob), (shoff_override, len(blob))
+        blob.extend(b"\x00" * (shoff_override - len(blob)))
     shoff = len(blob)
 
-    # Program headers (one PT_LOAD per loadable section).
+    def _pack_phdr(ph: SynthProgramHeader) -> bytes:
+        if bits == 32:
+            return struct.pack(
+                endian + "IIIIIIII",
+                ph.p_type,
+                ph.p_offset,
+                ph.p_vaddr,
+                ph.p_paddr,
+                ph.p_filesz,
+                ph.p_memsz,
+                ph.p_flags,
+                ph.p_align,
+            )
+        return struct.pack(
+            endian + "IIQQQQQQ",
+            ph.p_type,
+            ph.p_flags,
+            ph.p_offset,
+            ph.p_vaddr,
+            ph.p_paddr,
+            ph.p_filesz,
+            ph.p_memsz,
+            ph.p_align,
+        )
+
+    # Program headers (one PT_LOAD per loadable section, plus optional extra headers).
     ph_bytes = bytearray()
+    for ph in pre_phdrs:
+        ph_bytes.extend(_pack_phdr(ph))
+    first_load = True
     for s, foff, sz in zip(sections, sec_file_offs, sec_sizes):
         if not (s.in_load and (s.sh_flags & 0x2)):
             continue
         p_filesz = 0 if s.sh_type == 8 else sz
         p_memsz = sz
         p_paddr = s.lma if s.lma is not None else s.vaddr
+        p_vaddr = s.vaddr
+        p_offset = foff
+        if load_header and first_load and s.sh_type != 8:
+            assert p_vaddr >= foff and p_paddr >= foff, (p_vaddr, p_paddr, foff)
+            p_offset = 0
+            p_vaddr -= foff
+            p_paddr -= foff
+            p_filesz += foff
+            p_memsz += foff
+            first_load = False
         p_flags = 4 | (2 if (s.sh_flags & 1) else 0) | (1 if (s.sh_flags & 4) else 0)
-        if bits == 32:
-            ph_bytes.extend(
-                struct.pack(
-                    endian + "IIIIIIII",
-                    1,
-                    foff,
-                    s.vaddr,
-                    p_paddr,
-                    p_filesz,
-                    p_memsz,
-                    p_flags,
-                    max(1, s.align),
+        ph_bytes.extend(
+            _pack_phdr(
+                SynthProgramHeader(
+                    p_type=1,
+                    p_flags=p_flags,
+                    p_offset=p_offset,
+                    p_vaddr=p_vaddr,
+                    p_paddr=p_paddr,
+                    p_filesz=p_filesz,
+                    p_memsz=p_memsz,
+                    p_align=max(1, s.align),
                 )
             )
-        else:
-            ph_bytes.extend(
-                struct.pack(
-                    endian + "IIQQQQQQ",
-                    1,
-                    p_flags,
-                    foff,
-                    s.vaddr,
-                    p_paddr,
-                    p_filesz,
-                    p_memsz,
-                    max(1, s.align),
-                )
-            )
+        )
+    for ph in post_phdrs:
+        ph_bytes.extend(_pack_phdr(ph))
 
     def pack_shdr(
         name_off: int,
@@ -206,7 +269,7 @@ def build_synthetic_elf(
         sh_entsize: int,
     ) -> bytes:
         fmt = endian + ("IIIIIIIIII" if bits == 32 else "IIQQQQIIQQ")
-        return struct.pack(
+        raw_entry = struct.pack(
             fmt,
             name_off,
             sh_type,
@@ -219,6 +282,9 @@ def build_synthetic_elf(
             sh_align,
             sh_entsize,
         )
+        if sh_size > base_sh_size:
+            raw_entry += b"\x00" * (sh_size - base_sh_size)
+        return raw_entry
 
     sh_entries: list[bytes] = [pack_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
     for s, foff, sz in zip(sections, sec_file_offs, sec_sizes):
@@ -283,6 +349,26 @@ def build_synthetic_elf(
             0,
         )
     )
+    if duplicate_shstrtab:
+        second_idx = len(sh_entries)
+        sh_entries.append(
+            pack_shdr(
+                sh_name_offs[".shstrtab"],
+                3,
+                0,
+                0,
+                shstrtab2_off,
+                len(shstrtab),
+                0,
+                0,
+                1,
+                0,
+            )
+        )
+        if use_second_shstrtab:
+            shstrndx = second_idx
+    for _ in range(trailing_shdrs):
+        sh_entries.append(pack_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
     shnum = len(sh_entries)
     blob.extend(b"".join(sh_entries))
@@ -293,13 +379,13 @@ def build_synthetic_elf(
     eh_fmt = endian + ("HHIIIIIHHHHHH" if bits == 32 else "HHIQQQIHHHHHH")
     ehdr = ident + struct.pack(
         eh_fmt,
-        2,
+        e_type,
         e_machine,
         1,
         e_entry,
         phoff,
         shoff,
-        0,
+        e_flags,
         eh_size,
         ph_size,
         phnum,

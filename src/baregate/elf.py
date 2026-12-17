@@ -128,6 +128,88 @@ def _read_cstr(table: bytes, offset: int, what: str) -> str:
 
 
 @dataclass(frozen=True)
+class ElfHeaderField:
+    name: str
+    offset: int
+    size: int
+    fmt: str
+
+
+_ELF32_SHDR_HEADER_FIELDS: tuple[ElfHeaderField, ...] = (
+    ElfHeaderField("e_shoff", 32, 4, "I"),
+    ElfHeaderField("e_shnum", 48, 2, "H"),
+    ElfHeaderField("e_shstrndx", 50, 2, "H"),
+)
+
+_ELF64_SHDR_HEADER_FIELDS: tuple[ElfHeaderField, ...] = (
+    ElfHeaderField("e_shoff", 40, 8, "Q"),
+    ElfHeaderField("e_shnum", 60, 2, "H"),
+    ElfHeaderField("e_shstrndx", 62, 2, "H"),
+)
+
+
+def elf_standard_ehsize(elf_class: int) -> int:
+    """Return the standard ELF header size in bytes (52 for ELF32, 64 for ELF64)."""
+    if elf_class == ELFCLASS32:
+        return 52
+    if elf_class == ELFCLASS64:
+        return 64
+    raise ValueError(f"Unsupported ELF class: {elf_class}")
+
+
+def elf_header_shdr_fields(elf_class: int) -> tuple[ElfHeaderField, ...]:
+    """Return the ELF header fields that locate the non-loaded section header table."""
+    if elf_class == ELFCLASS32:
+        return _ELF32_SHDR_HEADER_FIELDS
+    if elf_class == ELFCLASS64:
+        return _ELF64_SHDR_HEADER_FIELDS
+    raise ValueError(f"Unsupported ELF class: {elf_class}")
+
+
+def read_elf_header_field(elf: ElfFile, field: ElfHeaderField) -> int:
+    """Decode a raw integer field from the ELF header at file offset 0."""
+    return int(struct.unpack_from(elf.endian + field.fmt, elf.raw, field.offset)[0])
+
+
+def elf_allows_loaded_ehdr_shdr_ignore(elf: ElfFile) -> bool:
+    """Return True when an ELF matches the standard layout for ignoring loaded
+    e_shoff/e_shnum/e_shstrndx differences in PT_LOAD byte comparisons.
+    """
+    std_ehsize = elf_standard_ehsize(elf.elf_class)
+    if elf.elf_class == ELFCLASS32:
+        e_phoff, e_shoff = struct.unpack_from(elf.endian + "II", elf.raw, 28)
+        (e_ehsize,) = struct.unpack_from(elf.endian + "H", elf.raw, 40)
+    else:
+        e_phoff, e_shoff = struct.unpack_from(elf.endian + "QQ", elf.raw, 32)
+        (e_ehsize,) = struct.unpack_from(elf.endian + "H", elf.raw, 52)
+
+    if e_ehsize != std_ehsize:
+        return False
+    if e_shoff == 0 or not elf.sections:
+        return False
+    if elf.program_headers and e_phoff < std_ehsize:
+        return False
+
+    entry_candidates = (elf.e_entry, elf.e_entry & ~1)
+    for ph in elf.load_segments:
+        if ph.p_filesz <= 0 or ph.p_offset >= std_ehsize:
+            continue
+        ov_len = min(ph.p_offset + ph.p_filesz, std_ehsize) - ph.p_offset
+        for entry in entry_candidates:
+            if (
+                ph.p_vaddr <= entry < ph.p_vaddr + ov_len
+                or ph.p_paddr <= entry < ph.p_paddr + ov_len
+            ):
+                return False
+
+    for sec in elf.sections:
+        if sec.is_alloc and not sec.is_nobits and sec.sh_size > 0 and sec.sh_offset < std_ehsize:
+            return False
+
+    return True
+
+
+@dataclass(frozen=True)
 class ProgramHeader:
     index: int
     p_type: int
@@ -706,6 +788,12 @@ def _make_build_id_info(
     elf: ElfFile, sec: SectionHeader, desc_offset: int, desc_size: int
 ) -> BuildIdInfo:
     file_offset = sec.sh_offset + desc_offset
+    std_ehsize = elf_standard_ehsize(elf.elf_class)
+    if file_offset < std_ehsize:
+        raise BinaryFormatError(
+            f"GNU build-id digest in section '{sec.name}' overlaps ELF header "
+            f"(digest offset=0x{file_offset:x} < 0x{std_ehsize:x})"
+        )
     vaddr = sec.sh_addr + desc_offset
     digest = elf.raw[file_offset : file_offset + desc_size]
     paddr_ranges = (

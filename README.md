@@ -1,6 +1,6 @@
 # baregate
 
-Verify firmware binary equivalence across ELF32/ELF64, Intel HEX, and linker `.map` files—masking only the GNU `build-id`—plus deterministic bare-metal C safety checks.
+Verify firmware binary equivalence across ELF32/ELF64, Intel HEX, and linker `.map` files with GNU `build-id` masking, plus deterministic bare-metal C safety checks.
 
 [![CI](https://github.com/seh8717/baregate/actions/workflows/ci.yml/badge.svg)](https://github.com/seh8717/baregate/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
@@ -12,16 +12,28 @@ Verify firmware binary equivalence across ELF32/ELF64, Intel HEX, and linker `.m
 ## Why `baregate`?
 
 - **Prove a refactor did not change the flashed image**: Compare `PT_LOAD` segments (including `VMA != LMA` `.data`), allocated ELF32/ELF64 sections, `.symtab` symbols, Intel HEX physical bytes, and GNU ld/LLD `.map` layouts across builds.
-- **Mask only the verified GNU `build-id` digest**: Instead of stripping sections or ignoring whole regions, `baregate` masks only the exact `build-id` digest bytes and fails if the note moves, resizes, or any other load byte changes.
+- **Mask the verified GNU `build-id` digest**: Instead of stripping sections or ignoring whole regions, `baregate` masks the exact `build-id` digest bytes and fails if the note moves or resizes. In ELF `PT_LOAD` comparisons, it also ignores `e_shoff`, `e_shnum`, and `e_shstrndx` when a segment loads the whole ELF header from file offset 0 in the usual linker layout and the entry point, program headers, and allocated sections do not overlap the header, reporting any difference as `INFO`. Intel HEX comparisons mask only the `build-id` digest, so any header difference in a HEX file still fails.
 - **Catch bare-metal C hazards without a compiler**: Run deterministic lexical/structural checks for forbidden `double` types (`fpu-double`), stray linker section attributes (`section-guard`), and missing `switch` `default:`, terminating `else`, or backward `goto` (`control-flow`).
 - **Run anywhere with Python 3.10+**: Zero runtime dependencies (`dependencies = []`) and no cross-toolchain binaries required in CI.
+
+## Compared with Existing Tools
+
+| Tool | Inputs | Pass/fail gate | Code bytes must match | Notes |
+| --- | --- | --- | --- | --- |
+| [`eu-elfcmp`](https://sourceware.org/elfutils/) (elfutils) | ELF | Yes (exit status) | Yes | Has `--ignore-build-id`; tested with `0.194` on small x86-64 ELFs (see below); does not read Intel HEX or linker maps. |
+| [`cverif`](https://github.com/KarpelesLab/cverif) (`--compare`) | ARM Thumb binaries | Yes | No (behavioural analysis) | From its documentation only (not tested); analyses whether binaries behave the same even when code bytes differ. |
+| [`elf_diff`](https://github.com/noseglasses/elf_diff) | ELF | No (diff report) | N/A | From its README only (not tested); reports size and symbol differences. |
+| `baregate` | ELF, Intel HEX, linker `.map` | Yes (exit status) | Yes | Reports diff addresses and byte values for sections and HEX (and physical ranges for `PT_LOAD` diffs), plus local symbol renames; Python stdlib only. |
+
+- If you only need a yes/no answer on two ELF files, `eu-elfcmp` may be all you need. Tested with `eu-elfcmp 0.194` on small x86-64 ELFs, it reported equal after a static function rename (without mentioning the rename), reported a difference (`section count`) when only debug info was removed unless both files were stripped first, and reported code and load-address changes by section or program header name.
+- `baregate` does not analyse behavioural equivalence like `cverif --compare`: it compares bytes, so code that changed but behaves the same still fails. It adds ELF, Intel HEX, and linker map checks in one Python stdlib-only gate, with exact diff addresses and byte values on section and HEX mismatches, physical ranges on `PT_LOAD` mismatches, and reported local renames.
 
 ## Quickstart
 
 Install directly from the GitHub release tag:
 
 ```bash
-python -m pip install "git+https://github.com/seh8717/baregate.git@v0.1.1"
+python -m pip install "git+https://github.com/seh8717/baregate.git@v0.1.2"
 baregate --version
 ```
 
@@ -148,8 +160,13 @@ compare stm32f4 stm32f407disco a39e9cdf2 8849515a0
 - **ELF32 & ELF64 parity** (little-endian and big-endian):
   - Bounds-checked header, `PT_LOAD` (`p_vaddr` -> `p_paddr`, including `VMA != LMA` `.data` sections), `SHF_ALLOC` section, and `.symtab` parsers.
   - Exact GNU `build-id` note (`NT_GNU_BUILD_ID = 3`, `GNU\0`) parsing with 4-byte and 8-byte ELF note alignment, plus `--build-id-section`, `--build-id-symbol`, and `--no-build-id`.
-  - Masks **only** the exact `build-id` digest bytes and fails if the `build-id` moves or changes size. HEX masking requires an allocated digest with a complete, unambiguous mapping from file offsets and virtual addresses to physical load addresses.
+  - Masks the exact `build-id` digest bytes and fails if the `build-id` moves or changes size. A `build-id` digest inside the ELF header is an input error. HEX masking skips only an allocated digest with a complete, unambiguous mapping from file offsets and virtual addresses to physical load addresses.
   - Both modes compare `PT_LOAD` segments in program-header order, including overlapping loads and zero-fill segments. Changes to `p_vaddr`, `p_paddr`, `p_filesz`, `p_memsz`, `p_flags` or `p_align` fail. Each file's `p_offset` selects the bytes to compare. Moving identical bytes within a file is allowed when the load layout stays the same.
+  - In both build-id modes, ELF `PT_LOAD` checks ignore differences in `e_shoff`, `e_shnum`, and `e_shstrndx` (which locate the section header table, which linkers normally do not load) and report them in one `INFO` finding (`LOAD_ELF_HEADER_SHDR_IGNORED`), only when all of these hold in both files:
+    - The matching `PT_LOAD` loads the whole standard ELF header from file offset `0` (`p_offset == 0`, `p_filesz >= 52` for ELF32 or `>= 64` for ELF64), and `e_ehsize` equals that standard size.
+    - A section header table exists (`e_shoff != 0`, with at least one parsed section).
+    - The program header table, the entry point (`e_entry` and `e_entry & ~1` across any `PT_LOAD` covering header bytes), and non-empty file-backed `SHF_ALLOC` sections do not overlap the ELF header.
+  - Every other ELF header byte, every program header byte, allocated section checks, and Intel HEX checks remain strict.
   - Images with neither file-backed load bytes nor file-backed allocated sections are rejected. Use `--no-build-id` for images without section headers.
   - For the symbols it compares, reports local symbol renames at identical binding, type, address, size and definition status as `RENAME` by default or `FAIL` with `--strict-renames`. Global and weak renames, moves, size changes, additions, removals and changes in definition status fail.
   - Leaves out symbols that exist only in debug sections, such as those GCC adds with LTO and `-g3`. This applies only to non-allocated `SHT_PROGBITS` sections named `.debug*`, `.zdebug*` or `.gnu.debuglto_*`, at address `0` and outside every `PT_LOAD` file range. All other symbols are compared. The `.symtab` totals include the symbols left out, and text output shows their number when it is not zero.
@@ -302,7 +319,7 @@ python -I -B tools/render_terminal_svg.py docs/demo.txt docs/demo.svg --title "b
 
 - `baregate check` is a fast, deterministic lexical/structural guard for bare-metal C hygiene; it is **not** a full C preprocessor, type checker, or compiler front end, and it does not expand `#include` trees or complex conditional `#if` branches.
 - `baregate parity` compares each supplied pair independently. Full coverage describes which artifacts were compared. It does not establish that the HEX and map were produced from the supplied ELF or prove semantic equivalence after code generation changes.
-- Non-allocated ELF sections such as `.debug_*` and `.comment` are excluded from section byte comparisons. Symbols in unloaded debug sections are left out of the symbol comparison. Load comparisons include embedded headers and padding in both modes. The default mode skips only verified digest bytes with an unambiguous physical mapping.
+- Non-allocated ELF sections such as `.debug_*` and `.comment` are excluded from section byte comparisons. Symbols in unloaded debug sections are left out of the symbol comparison. Load comparisons include embedded headers and padding in both modes, except `e_shoff`, `e_shnum`, and `e_shstrndx` when a segment loads the whole ELF header from file offset 0 in the usual linker layout and the entry point, program headers, and allocated sections do not overlap the header. Code that reads or runs its own loaded ELF header bytes can see the difference, and `baregate` only reports it as `INFO`. An Intel HEX file that contains those bytes still fails. Outside that header exception, the default mode skips only verified `build-id` digest bytes with an unambiguous physical mapping.
 
 ## License
 

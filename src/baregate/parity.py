@@ -19,9 +19,13 @@ from baregate.elf import (
     STB_LOCAL,
     SectionHeader,
     bind_name,
+    elf_allows_loaded_ehdr_shdr_ignore,
+    elf_header_shdr_fields,
+    elf_standard_ehsize,
     find_build_id,
     is_debug_section_name,
     parse_elf_file,
+    read_elf_header_field,
     sym_type_name,
 )
 from baregate.errors import BinaryFormatError, ConfigError
@@ -383,13 +387,26 @@ def _compare_elf_headers(
         )
 
 
+def _format_ehdr_shdr_value(name: str, value: int) -> str:
+    if name == "e_shoff":
+        return f"0x{value:X}"
+    return str(value)
+
+
 def _compare_loads(
     ref: ElfFile,
     cand: ElfFile,
     masked_ranges: tuple[tuple[int, int], ...],
     findings: list[ParityFinding],
 ) -> None:
-    """Compare PT_LOADs in loader order, masking verified physical digest bytes only."""
+    """Compare PT_LOADs in loader order.
+
+    Masks verified physical build-id digest bytes. When both ELFs match the
+    standard layout (standard e_ehsize, section table present, no program header
+    table / entry point / allocated section overlapping the ELF header), also
+    ignores e_shoff, e_shnum, and e_shstrndx differences in matching PT_LOADs
+    that load the full ELF header from file offset 0.
+    """
     left, right = ref.load_segments, cand.load_segments
     for side, elf, loads in (("reference", ref, left), ("candidate", cand, right)):
         if not any(p.p_filesz for p in loads) and not any(
@@ -404,6 +421,18 @@ def _compare_loads(
         ))
         return
 
+    allow_ehdr_ignore = (
+        ref.elf_class == cand.elf_class
+        and ref.endian == cand.endian
+        and elf_allows_loaded_ehdr_shdr_ignore(ref)
+        and elf_allows_loaded_ehdr_shdr_ignore(cand)
+    )
+    std_ehsize = elf_standard_ehsize(ref.elf_class) if allow_ehdr_ignore else 0
+    shdr_fields = elf_header_shdr_fields(ref.elf_class) if allow_ehdr_ignore else ()
+    shdr_rel_masks = tuple((f.offset, f.offset + f.size) for f in shdr_fields)
+    ignored_fields: dict[str, tuple[int, int]] = {}
+    ignored_segments: list[int] = []
+
     fields = ("p_paddr", "p_vaddr", "p_filesz", "p_memsz", "p_flags", "p_align")
     for index, (r, c) in enumerate(zip(left, right)):
         changed = [name for name in fields if getattr(r, name) != getattr(c, name)]
@@ -417,14 +446,71 @@ def _compare_loads(
         # Offsets select bytes within each file and need not be identical.
         r_bytes = memoryview(ref.raw)[r.p_offset : r.p_offset + r.p_filesz]
         c_bytes = memoryview(cand.raw)[c.p_offset : c.p_offset + c.p_filesz]
-        for start, stop in unmasked_spans(r.p_paddr, r.p_filesz, masked_ranges):
-            if r_bytes[start:stop] != c_bytes[start:stop]:
-                findings.append(ParityFinding(
-                    "elf", "FAIL", "LOAD_BYTES_DIFF",
-                    f"PT_LOAD[{index}] bytes differ in physical range "
-                    f"0x{r.p_paddr + start:X}..0x{r.p_paddr + stop:X}",
-                ))
+
+        ehdr_masks_tuple: tuple[tuple[int, int], ...] = ()
+        if allow_ehdr_ignore and r.p_offset == 0 and c.p_offset == 0 and r.p_filesz >= std_ehsize:
+            ehdr_masks_tuple = shdr_rel_masks
+            seg_ignored_any = False
+            for hdr_field in shdr_fields:
+                f_start = hdr_field.offset
+                f_end = f_start + hdr_field.size
+                if r_bytes[f_start:f_end] != c_bytes[f_start:f_end]:
+                    if hdr_field.name not in ignored_fields:
+                        ignored_fields[hdr_field.name] = (
+                            read_elf_header_field(ref, hdr_field),
+                            read_elf_header_field(cand, hdr_field),
+                        )
+                    seg_ignored_any = True
+            if seg_ignored_any:
+                ignored_segments.append(index)
+
+        load_diff_found = False
+        for span_start, span_stop in unmasked_spans(r.p_paddr, r.p_filesz, masked_ranges):
+            for sub_start, sub_stop in unmasked_spans(
+                span_start, span_stop - span_start, ehdr_masks_tuple
+            ):
+                abs_start = span_start + sub_start
+                abs_stop = span_start + sub_stop
+                if r_bytes[abs_start:abs_stop] != c_bytes[abs_start:abs_stop]:
+                    findings.append(ParityFinding(
+                        "elf", "FAIL", "LOAD_BYTES_DIFF",
+                        f"PT_LOAD[{index}] bytes differ in physical range "
+                        f"0x{r.p_paddr + abs_start:X}..0x{r.p_paddr + abs_stop:X}",
+                    ))
+                    load_diff_found = True
+                    break
+            if load_diff_found:
                 break
+
+    if ignored_fields:
+        ordered_names = [f.name for f in shdr_fields if f.name in ignored_fields]
+        parts = [
+            f"{name} {_format_ehdr_shdr_value(name, ignored_fields[name][0])}"
+            f" -> {_format_ehdr_shdr_value(name, ignored_fields[name][1])}"
+            for name in ordered_names
+        ]
+        seg_label = ", ".join(f"PT_LOAD[{idx}]" for idx in ignored_segments)
+        findings.append(
+            ParityFinding(
+                category="elf",
+                severity="INFO",
+                code="LOAD_ELF_HEADER_SHDR_IGNORED",
+                message=(
+                    f"Ignored ELF header section-table field diff in {seg_label}: "
+                    f"{', '.join(parts)}"
+                ),
+                details={
+                    "segments": ignored_segments,
+                    "fields": {
+                        name: {
+                            "ref": ignored_fields[name][0],
+                            "cand": ignored_fields[name][1],
+                        }
+                        for name in ordered_names
+                    },
+                },
+            )
+        )
 
 
 def _check_build_id_consistency(
